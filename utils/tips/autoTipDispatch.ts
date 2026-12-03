@@ -63,7 +63,8 @@ export async function sendCurrentMonthTips(motherId: string, actorId: string | n
   if (covered?.length) return skip(month, 'manual-sent');
 
   const high = mother.risk_level === 'high';
-  const jobs: { slug: string; content: string }[] = [];
+  const jobs: { slug: string; content: string; refs?: string[] }[] = [];
+  let lowTipId: string | null = null;
   if (high) {
     const { data: links } = await admin
       .from('pregnant_mother_indicators')
@@ -79,21 +80,39 @@ export async function sendCurrentMonthTips(motherId: string, actorId: string | n
     for (const label of labels) {
       const { data: row } = await admin
         .from('indicator_monthly_advice')
-        .select('content')
+        .select('id,content')
         .eq('indicator_label', label)
         .eq('month', month)
         .maybeSingle();
-      if (row?.content) jobs.push({ slug: adviceSlug(label), content: row.content as string });
+      if (!row?.content) continue;
+      let refs: string[] | undefined;
+      try {
+        const { data: linked } = await admin
+          .from('high_advice_reference_links')
+          .select('tip_references!inner(position,citation)')
+          .eq('advice_id', row.id);
+        const cites = (linked ?? []).map((entry) => {
+          const ref = (entry as {
+            tip_references: { position: number; citation: string } | { position: number; citation: string }[];
+          }).tip_references;
+          return Array.isArray(ref) ? ref[0] : ref;
+        }).filter((ref) => ref !== undefined);
+        if (cites.length) refs = cites.sort((a, b) => a.position - b.position).map((cite) => cite.citation);
+      } catch {
+        /* Pre-migration fallback to the full pool. */
+      }
+      jobs.push({ slug: adviceSlug(label), content: row.content as string, refs });
     }
     if (jobs.length === 0) return skip(month, 'no-content');
   } else {
     const { data: template } = await admin
       .from('monthly_tips')
-      .select('content')
+      .select('id,content')
       .eq('month', month)
       .eq('risk_level', 'low')
       .maybeSingle();
     if (!template?.content) return skip(month, 'no-content');
+    lowTipId = template.id as string;
     jobs.push({ slug: 'lowrisk', content: template.content as string });
   }
 
@@ -104,6 +123,21 @@ export async function sendCurrentMonthTips(motherId: string, actorId: string | n
     if (refs?.length) {
       citeHigh = refs.map((row) => row.citation as string);
       citeLow = refs.slice(0, 2).map((row) => row.citation as string);
+    }
+    if (!high && lowTipId) {
+      const { data: linked } = await admin
+        .from('low_tip_reference_links')
+        .select('tip_references!inner(position,citation)')
+        .eq('monthly_tip_id', lowTipId);
+      const rows = (linked ?? []).map((row) => {
+        const ref = (row as {
+          tip_references: { position: number; citation: string } | { position: number; citation: string }[];
+        }).tip_references;
+        return Array.isArray(ref) ? ref[0] : ref;
+      }).filter((ref) => ref !== undefined);
+      if (rows.length) {
+        citeLow = rows.sort((a, b) => a.position - b.position).map((row) => row.citation);
+      }
     }
   } catch {
     /* Pre-migration fallback to built-in citations. */
@@ -129,7 +163,7 @@ export async function sendCurrentMonthTips(motherId: string, actorId: string | n
       eventKey,
       category: 'health_tip',
       title: tipTitle(month, high),
-      message: tipNoticeText(job.content, high, high ? citeHigh : citeLow),
+      message: tipNoticeText(job.content, high, high ? (job.refs ?? citeHigh) : citeLow),
     });
     if (notice) notices++;
     const summary = await dispatchSmsEvent(eventKey, actorId);
